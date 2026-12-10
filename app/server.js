@@ -233,6 +233,7 @@ function usageSnapshot(forSession) {
   const sid = forSession || resolveUsageSession();
   return usageWithSession(usage.snapshot(ledger, {
     session: sid, cfg: config.usage, ready: usageReady, now: Date.now(),
+    chartSession: !!pinnedSession && sid === pinnedSession,
   }), sid);
 }
 

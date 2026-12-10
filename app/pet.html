@@ -670,7 +670,22 @@ let theme = 'cyber', fs = 1, mode = 'ball', prevState = null, curOpacity = 100;
 let lastGif = null, bust = 0, lastState = null, topmost = true;
 let usageOpen = false, uvTab = 'session';
 
-function setVar(n, v){ document.documentElement.style.setProperty(n, v); }
+// Writing a CSS custom property invalidates style for the whole tree that reads
+// it (here: essentially every widget). render() runs on every SSE frame, so the
+// value is compared first — an unchanged state must not touch the document.
+let lastStateColor = '';
+function setVar(n, v){
+  if (n === '--st'){ if (v === lastStateColor) return; lastStateColor = v; }
+  document.documentElement.style.setProperty(n, v);
+}
+// Same idea for text: assigning textContent to the value it already has still
+// marks the node dirty and re-lays it out. These helpers make the "identical
+// frame" cost zero DOM mutations instead of fourteen.
+function setText(el, v){
+  const s = String(v);
+  if (el.textContent !== s) el.textContent = s;
+}
+function setTitle(el, v){ if (el.title !== v) el.title = v; }
 function toastMsg(t){ toast.textContent = t; toast.classList.add('show'); setTimeout(()=>toast.classList.remove('show'), 900); }
 
 // ---- WebView2 host bridge ----
@@ -696,7 +711,9 @@ function setMode(m){
   document.body.classList.add('mode-' + m);
   if (m === 'panel') {
     callHost('Resize', panelW, panelH);
-    schedulePanelSync(140);           // after the viewport has actually grown
+    // The window grew, so the content is laid out at a new width: force the
+    // measure once the resize has landed rather than leaving it to a frame.
+    schedulePanelSync(140, true);
   } else {
     callHost('Resize', BALL_W, BALL_H);
   }
@@ -715,9 +732,31 @@ function maxPanelW(){
   return Math.max(PANEL_MIN_W, Math.min(PANEL_MAX_W, aw - 20));
 }
 let panelSyncTimer = null;
-function schedulePanelSync(delay){
+// `force` distinguishes "the content may have changed shape" (a new alert card, a
+// session row, the usage page opening) from the per-frame request render() makes.
+// Measuring costs a style recalc plus one layout per element; doing that on every
+// SSE frame for a panel whose height did not change is pure waste, so an
+// unforced sync is skipped when the structure is provably identical.
+function schedulePanelSync(delay, force){
+  if (force) panelSyncDirty = true;
   if (panelSyncTimer) return;
   panelSyncTimer = setTimeout(() => { panelSyncTimer = null; syncPanelHeight(); }, delay || 80);
+}
+let panelSyncDirty = true;
+// What the height actually depends on. Text that stays the same length does not
+// change any of it; text that wraps differently comes with a new count.
+function panelShape(){
+  // Counts for the things that add rows, plus the LENGTH of every single-line
+  // text that can still wrap (a long tool label or session name changes the
+  // height without changing any count). Lengths are O(1) and read no layout.
+  return [
+    alertStack.childElementCount, sessionList.childElementCount,
+    usageOpen ? 'u' + uvTab + (usageViewEl.hidden ? 0 : 1) : 'p',
+    alertBadge.hidden ? 0 : 1, fs,
+    stateCn.textContent.length, nowEl.textContent.length,
+    uvWho.textContent.length, uvSparkLabel.textContent.length,
+    (lastState && lastState.usage && lastState.usage.sessionTitle || '').length,
+  ].join('|');
 }
 // The usage page is an absolute layer inside the stage. Its intrinsic height is
 // what the stage has to provide when it is open — measuring its BOX would feed
@@ -745,6 +784,9 @@ function measureUsageMin(){
 }
 function measurePanelMin(){
   const p = document.getElementById('panel');
+  // One layout read, not one per child: getBoundingClientRect forces a synchronous
+  // style + layout flush, and measureUsageMin() calls getComputedStyle per row.
+  // Batched together they cost one recalc instead of a dozen.
   const cs = getComputedStyle(p);
   let h = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)
         + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
@@ -760,12 +802,22 @@ function measurePanelMin(){
   }
   return Math.ceil(h);
 }
+let panelShapeLast = '';
 function syncPanelHeight(){
   if (mode !== 'panel') return;
   // Before the host resize lands the page is still 150px wide, where Chinese
   // wraps three times as often and the measurement is nonsense.
   if (window.innerWidth < 300) { schedulePanelSync(160); return; }
+  const shape = panelShape();
+  if (!panelSyncDirty && shape === panelShapeLast) return;
+  panelShapeLast = shape;
+  panelSyncDirty = false;
   const need = measurePanelMin();
+  // The panel's own resize changes the viewport width, which changes wrapping,
+  // which changes `need` on the next measure — the old code simply re-measured
+  // every frame, so the loop never settled visibly. Now the shape is recorded
+  // BEFORE the resize lands; the frame that follows sees the same shape and does
+  // not re-measure. Windows flag the rest as needing one more pass.
   const cap = maxPanelH();
   const target = Math.max(PANEL_H, Math.min(cap, need));
   if (manualPanel) {
@@ -790,7 +842,18 @@ function syncPanelHeight(){
 // a title bar. A movement under 2px stays a click, so the buttons still work.
 function makeDraggable(el, opts){
   const skip = (opts && opts.skip) || function(){ return false; };
-  let drag = null, moved = false;
+  let drag = null, moved = false, pending = null, frame = 0;
+  // Every pointermove used to call into the host, i.e. one cross-process Move per
+  // mouse event (~120-250Hz with a gaming mouse), each one moving the OS window.
+  // The deltas are now summed and applied once per animation frame — the window
+  // can only present one position per frame anyway, and the sum is the same.
+  const flush = () => {
+    frame = 0;
+    if (!pending) return;
+    const dx = pending.x, dy = pending.y;
+    pending = null;
+    callHost('Move', dx, dy);
+  };
   el.addEventListener('pointerdown', (e) => {
     if (e.button === 2) return;              // right-click is the bubble menu
     if (skip(e.target)) return;              // buttons inside the drag zone
@@ -806,9 +869,16 @@ function makeDraggable(el, opts){
     // screenX/Y, not clientX/Y: the window moves under the cursor, so page
     // coordinates would feed the delta back into itself.
     if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
-    if (moved) callHost('Move', dx, dy);
+    if (!moved) return;
+    pending = pending ? { x: pending.x + dx, y: pending.y + dy } : { x: dx, y: dy };
+    if (!frame) frame = requestAnimationFrame(flush);
   });
-  function end(){ drag = null; el.classList.remove('dragging'); }
+  function end(){
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    flush();                                 // the tail of the movement is never lost
+    drag = null;
+    el.classList.remove('dragging');
+  }
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
   return { moved: () => moved, dragging: () => !!drag };
@@ -828,11 +898,12 @@ function applyState(j){
   // nothing in a language the panel is otherwise written in. The specific command
   // hint the user still needs stays verbatim in the 现在 row ("运行 Bash").
   const tool = (s === 'working' && j.tool) ? j.tool : '';
-  stateEl.textContent = CN[s] || s;
-  stateCn.textContent = tool ? toolLabel(tool) : '';
-  stateCn.title = tool ? ('正在执行：' + toolTitle(tool)) : '';
-  ballStatus.textContent = tool ? toolLabel(tool) : (CN[s] || '');
-  petImg.classList.toggle('dim', s === 'offline');
+  setText(stateEl, CN[s] || s);
+  setText(stateCn, tool ? toolLabel(tool) : '');
+  setTitle(stateCn, tool ? ('正在执行：' + toolTitle(tool)) : '');
+  setText(ballStatus, tool ? toolLabel(tool) : (CN[s] || ''));
+  const dim = s === 'offline';
+  if (petImg.classList.contains('dim') !== dim) petImg.classList.toggle('dim', dim);
 
   const gifKey = (s === 'working' && j.long) ? 'working_long' : s;
   if (gifKey !== lastGif){
@@ -889,26 +960,57 @@ function alertCfg(){
   return c;
 }
 function alertsOn(){ return alertCfg().enabled !== false; }
+// `theme`/`fs` are the desired values; the DOM is compared against what was last
+// APPLIED, not against those variables. boot() assigns the stored values first and
+// then calls these — comparing with the variable made the stored theme/font size
+// silently not apply (the page kept the CSS defaults).
 function applyTheme(t){
+  const changed = t !== theme || document.documentElement.getAttribute('data-theme') !== t;
   theme = t;
-  document.documentElement.setAttribute('data-theme', t);
-  titleTxt.title = 'CLAUDE.PET // ' + (THEME_NAMES[t] || 'CYBER');
-  if (lastState) applyState(lastState);
-  // Session dots are painted from the theme palette, so force a rebuild.
-  sessionSig = '';
-  if (lastState) renderSessions(lastState.sessions);
-  persistConfig();
+  if (changed) {
+    document.documentElement.setAttribute('data-theme', t);
+    titleTxt.title = 'CLAUDE.PET // ' + (THEME_NAMES[t] || 'CYBER');
+    if (lastState) applyState(lastState);
+    // Session dots are painted from the theme palette, so force a rebuild.
+    sessionSig = '';
+    if (lastState) renderSessions(lastState.sessions);
+    // persistConfig() is a network round-trip plus a config write. On boot the
+    // stored theme is already what the server has; cycling to it is a no-op.
+    if (document.documentElement.dataset.themeReady) persistConfig();
+    document.documentElement.dataset.themeReady = '1';
+  } else if (!titleTxt.title) {
+    titleTxt.title = 'CLAUDE.PET // ' + (THEME_NAMES[t] || 'CYBER');
+  }
 }
 function cycleTheme(){ applyTheme(THEMES[(THEMES.indexOf(theme)+1) % THEMES.length]); toastMsg('THEME ' + THEME_NAMES[theme]); }
-function applyFs(v){ fs = Math.min(FS_MAX, Math.max(FS_MIN, v)); setVar('--fs', String(fs)); schedulePanelSync(120); }
+function applyFs(v){
+  const next = Math.min(FS_MAX, Math.max(FS_MIN, v));
+  const cur = document.documentElement.style.getPropertyValue('--fs');
+  const want = String(next);
+  if (next === fs && cur === want) return;   // already applied: nothing to sync
+  fs = next;
+  setVar('--fs', want);
+  schedulePanelSync(120, true);     // font size changes every row's height
+}
 
+// Runs once a second. The clock string changes every tick by definition, but the
+// activity bar only moves while a state frame says claude is active: once the pet
+// has gone quiet the width and the age text are recomputed from a clock that no
+// longer changes anything, so those writes are skipped once fully idle.
+let lastTickAge = -1;
 function tick(){
   const d = new Date();
   clockEl.textContent = String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')+':'+String(d.getSeconds()).padStart(2,'0');
   if (lastState){
     const age = Math.max(0, Date.now() - lastState.lastActivity);
-    fill.style.width = Math.min(100, (age/30000)*100).toFixed(1) + '%';
-    ageEl.textContent = '静默 ' + (age/1000).toFixed(1) + 's';
+    // The bar saturates at 100% after 30s; past that only the text keeps changing,
+    // and past 10 minutes nobody reads the tenth of a second. Re-rendering it
+    // every second for a desk that is idle all afternoon is wasted layout.
+    if (age >= 600000 && lastTickAge >= 600000) return;
+    lastTickAge = age;
+    const w = Math.min(100, (age/30000)*100).toFixed(1) + '%';
+    if (fill.style.width !== w) fill.style.width = w;
+    setText(ageEl, '静默 ' + (age/1000).toFixed(1) + 's');
   }
 }
 
@@ -947,31 +1049,55 @@ function modelText(m){
     .replace(/-\d{8}$/, '')
     .replace(/-\d{4}$/, '');
 }
+// The strip is redrawn on every frame; guard it the same way as the page.
+let usageBarSig = '';
 function renderUsage(u){
   if (!u) return;
   const ready = !!u.ready;
   const s = u.session || {};
   const pct = (u.ctx && u.ctx.pct) || 0;
-  uIn.textContent = ready ? fmtTok(s.input) : '…';
-  uOut.textContent = ready ? fmtTok(s.out) : '…';
-  modelEl.textContent = ready ? (modelText(u.model) || '—') : '…';
-  modelEl.title = u.model ? ('当前模型：' + u.model) : '尚未识别到模型';
-  uCtxPct.textContent = ready ? pct + '%' : '--%';
-  uFill.style.width = (ready ? pct : 0) + '%';
   const lv = ready ? ctxLevel(pct) : '';
+  const who = u.sessionTitle || (u.sessionId ? '会话 ' + u.sessionId.slice(0, 8) : '');
+  const sig = [ready ? 1 : 0, s.input || 0, s.out || 0, u.model || '', pct, u.sessionId || '', who].join('|');
+  if (sig === usageBarSig) return;
+  usageBarSig = sig;
+  setText(uIn, ready ? fmtTok(s.input) : '…');
+  setText(uOut, ready ? fmtTok(s.out) : '…');
+  setText(modelEl, ready ? (modelText(u.model) || '—') : '…');
+  setTitle(modelEl, u.model ? ('当前模型：' + u.model) : '尚未识别到模型');
+  setText(uCtxPct, ready ? pct + '%' : '--%');
+  const w = (ready ? pct : 0) + '%';
+  if (uFill.style.width !== w) uFill.style.width = w;
   usageBar.classList.toggle('warn', lv === 'warn');
   usageBar.classList.toggle('over', lv === 'over');
-  const who = u.sessionTitle || (u.sessionId ? '会话 ' + u.sessionId.slice(0, 8) : '');
-  usageBar.title = (who ? '本次会话：' + who + '\n' : '')
-    + '本次 token · 上下文 ' + pct + '% — 点击查看详情';
+  setTitle(usageBar, (who ? '本次会话：' + who + '\n' : '')
+    + '本次 token · 上下文 ' + pct + '% — 点击查看详情');
+}
+// What the usage page shows, as a string. render() calls this on every frame and
+// the page itself re-renders on every tick, but the contents only change when a
+// number changes — the old code tore down and rebuilt the seven-column chart on
+// each call, which was a full subtree of DOM nodes per SSE frame.
+let usageViewSig = '';
+function usageViewSignature(u, tab){
+  const b = (tab === 'session' ? u.session : tab === 'today' ? u.today : u.total) || {};
+  const ctx = u.ctx || {};
+  return [
+    tab, b.input || 0, b.out || 0, b.hit, b.msgs || 0,
+    u.sessionId || '', u.sessionTitle || '', u.pinned ? 1 : 0,
+    ctx.tokens || 0, ctx.window || 0, ctx.pct || 0,
+    (u.spark || []).map((d) => d.tokens).join('.'),
+  ].join('|');
 }
 function renderUsageView(u){
   if (!u) return;
+  const sig = usageViewSignature(u, uvTab);
+  if (sig === usageViewSig) return;
+  usageViewSig = sig;
   const b = (uvTab === 'session' ? u.session : uvTab === 'today' ? u.today : u.total) || {};
-  uvIn.textContent = fmtTok(b.input);
-  uvOut.textContent = fmtTok(b.out);
-  uvHit.textContent = (b.hit === null || b.hit === undefined) ? '—' : b.hit + '%';
-  uvMsgs.textContent = String(b.msgs || 0);
+  setText(uvIn, fmtTok(b.input));
+  setText(uvOut, fmtTok(b.out));
+  setText(uvHit, (b.hit === null || b.hit === undefined) ? '—' : b.hit + '%');
+  setText(uvMsgs, String(b.msgs || 0));
 
   // Only the session tab has a conversation to name; today/total are aggregates.
   // "未命名会话" used to appear whenever the title lookup missed, which told the
@@ -980,21 +1106,23 @@ function renderUsageView(u){
   const sid = u.sessionId || '';
   uvWhoRow.hidden = uvTab !== 'session';
   if (uvTab === 'session'){
-    uvWho.textContent = u.sessionTitle || (sid ? '会话 ' + sid.slice(0, 8) : '暂无活动会话');
-    uvSid.textContent = u.sessionTitle && sid ? sid.slice(0, 8) : '';
+    setText(uvWho, u.sessionTitle || (sid ? '会话 ' + sid.slice(0, 8) : '暂无活动会话'));
+    setText(uvSid, u.sessionTitle && sid ? sid.slice(0, 8) : '');
     uvFollow.hidden = !u.pinned;
     const tip = (u.sessionTitle ? u.sessionTitle + '\n' : '') + (sid ? '会话 ID：' + sid : '未识别到当前会话')
       + (u.pinned ? '\n已固定为本次会话，点「跟随最新」回到最新对话' : '');
-    uvWho.title = tip;
-    uvWhoRow.title = tip;
+    setTitle(uvWho, tip);
+    setTitle(uvWhoRow, tip);
   }
 
   const ctx = u.ctx || { tokens:0, window:0, pct:0 };
   // The context figure is a property of the running session, not of a day bucket.
   uvCtxRow.hidden = uvTab !== 'session';
-  uvCtx.textContent = fmtTok(ctx.tokens) + ' / ' + fmtTok(ctx.window);
-  uvFill.style.width = ctx.pct + '%';
-  uvFill.className = ctxLevel(ctx.pct);
+  setText(uvCtx, fmtTok(ctx.tokens) + ' / ' + fmtTok(ctx.window));
+  const w = ctx.pct + '%';
+  if (uvFill.style.width !== w) uvFill.style.width = w;
+  const lv = ctxLevel(ctx.pct);
+  if (uvFill.className !== lv) uvFill.className = lv;
 
   // Seven columns, each labelled in place: value above the bar, date below. The
   // old chart only exposed a day's numbers through a hover title, which is not a
@@ -1002,9 +1130,9 @@ function renderUsageView(u){
   const spark = u.spark || [];
   // The footer names WHAT the chart is: machine-wide by default, or the pinned
   // conversation. Without this the bars silently changed meaning on a click.
-  uvSparkLabel.textContent = u.pinned ? '该会话近 7 天' : '近 7 天用量';
+  setText(uvSparkLabel, u.pinned ? '该会话近 7 天' : '近 7 天用量');
   const max = Math.max(1, spark.map((d) => d.tokens).reduce((a, c) => Math.max(a, c), 0));
-  uvSpark.innerHTML = '';
+  uvSpark.textContent = '';
   spark.forEach((d, i) => {
     const isToday = i === spark.length - 1;
     const col = document.createElement('div');
@@ -1033,12 +1161,12 @@ function setUsagePage(on){
   bUsage.classList.toggle('on', on);
   document.body.classList.toggle('usage-mode', on);
   if (on && lastState) renderUsageView(lastState.usage);
-  schedulePanelSync();
+  schedulePanelSync(0, true);
 }
 function syncAlertsToggle(){
   const on = alertsOn();
   uvAlerts.classList.toggle('on', on);
-  uvAlerts.textContent = on ? '开' : '关';
+  setText(uvAlerts, on ? '开' : '关');
 }
 
 // ---- alerts ----
@@ -1070,20 +1198,27 @@ let ballAlertTimer = null;
 const ballAlertDismissed = new Set();  // keys whose 10s window has already elapsed
 
 function hideBallAlert(){
+  if (ballAlert.hidden) return;
   ballAlert.hidden = true;
-  ballAlert.textContent = '';
   ballAlertKey = '';
 }
 
+// Runs on every SSE frame, so the badge writes are guarded too: setting the same
+// textContent/hidden again is a DOM mutation and a style invalidation for nothing.
+let badgeSig = '';
 function renderAlertIndicators(){
   const unread = unreadAlerts();
   const n = unread.length;
-  alertBadge.hidden = n === 0;
-  alertBadge.textContent = n;
-  alertBadge.title = n ? n + ' 条未读告警，点击查看' : '';
-  ballBadge.hidden = n === 0;
-  ballBadge.textContent = n;
-  ballBadge.title = alertBadge.title;
+  const sig = unread.map((a) => a.id + ':' + a.firedAt).join(',');
+  if (sig !== badgeSig){
+    badgeSig = sig;
+    alertBadge.hidden = n === 0;
+    setText(alertBadge, n);
+    setTitle(alertBadge, n ? n + ' 条未读告警，点击查看' : '');
+    ballBadge.hidden = n === 0;
+    setText(ballBadge, n);
+    setTitle(ballBadge, alertBadge.title);
+  }
 
   // The ball strip follows the unread set too: acknowledging is the user saying
   // "seen it", so it goes quiet even though the condition is still standing.
@@ -1100,7 +1235,9 @@ function renderAlertIndicators(){
   ballAlertKey = key;
   ballAlert.hidden = false;
   ballAlert.className = 'ball-alert' + (a.level === 'crit' ? ' crit' : '');
-  ballAlert.title = a.title + ' — ' + a.detail;
+  setTitle(ballAlert, a.title + ' — ' + a.detail);
+  // Rebuilt only when the key changes (the countdown must restart), so this is a
+  // once-per-firing cost, not a per-frame one.
   ballAlert.textContent = '';
   const b = document.createElement('b');
   b.textContent = a.title;
@@ -1224,7 +1361,7 @@ function toggleSession(id){
   if (id && !pinnedIs(id)) pinSession(id);
   sessionSig = '';                 // force a rebuild with the new open row
   renderSessions((lastState && lastState.sessions) || []);
-  schedulePanelSync();
+  schedulePanelSync(0, true);
 }
 function pinnedIs(id){
   return !!(lastState && lastState.usage && lastState.usage.pinned && lastState.usage.sessionId === id);
@@ -1248,7 +1385,7 @@ function toggleAllSessions(){
   sessionsAll = !sessionsAll;
   sessionSig = '';
   renderSessions((lastState && lastState.sessions) || []);
-  schedulePanelSync();
+  schedulePanelSync(0, true);
 }
 
 function renderSessions(list){
@@ -1276,15 +1413,16 @@ function renderSessions(list){
   if (sig === sessionSig) {
     // same shape: only the ages moved. This also keeps the expanded card's
     // "最新反馈" live when a new message did change lastTs — that changes sig,
-    // so it goes through the rebuild below instead.
+    // so it goes through the rebuild below instead. The age text only has
+    // second granularity, so setText skips most of these writes.
     const rows = sessionList.querySelectorAll('.srow[data-id]');
     arr.forEach((s, i) => {
       const meta = rows[i] && rows[i].querySelector('.smeta');
-      if (meta) meta.textContent = sessionAgeText(s);
+      if (meta) setText(meta, sessionAgeText(s));
     });
     const age = sessionList.querySelector('.sdetail b[data-age]');
     const open = openSessionId && all.find((x) => x.id === openSessionId);
-    if (age && open) age.textContent = sessionAgeText(open);
+    if (age && open) setText(age, sessionAgeText(open));
     return;
   }
   sessionSig = sig;
@@ -1314,8 +1452,7 @@ function renderSessions(list){
     row.appendChild(dot); row.appendChild(title); row.appendChild(meta); row.appendChild(chev);
     row.addEventListener('click', () => toggleSession(s.id));
     sessionList.appendChild(row);
-    if (isOpen) sessionList.appendChild(buildSessionDetail(s));
-  });
+    if (isOpen) sessionList.appendChild(buildSessionDetail(s));  });
   if (extra > 0) {
     const more = document.createElement('div');
     more.className = 'srow more';
@@ -1392,7 +1529,7 @@ function pushAlertBubble(a){
     el.classList.add('out');
     // The panel height was sized around this card; give the space back when it
     // leaves, even if no state frame happens to arrive at that moment.
-    setTimeout(() => { el.remove(); schedulePanelSync(260); }, 200);
+    setTimeout(() => { el.remove(); schedulePanelSync(260, true); }, 200);
   };
   el.querySelector('.al-x').addEventListener('click', (e) => { e.stopPropagation(); close(true); });
   el.addEventListener('click', () => close(true));
@@ -1401,7 +1538,7 @@ function pushAlertBubble(a){
   alertStack.appendChild(el);
   while (alertStack.children.length > ALERT_MAX) alertStack.removeChild(alertStack.firstChild);
   alertBeep(a.level);
-  schedulePanelSync();
+  schedulePanelSync(0, true);
 }
 
 function render(json){
@@ -1409,16 +1546,18 @@ function render(json){
   applyState(json);
   // CLI ON* means the Claude Code hooks are feeding us (exact phase); without the
   // star the pet is inferring the phase from the transcript alone.
-  cliEl.textContent = (json.claude ? 'ON' : 'OFF') + (json.hooked ? '*' : '');
-  cliEl.title = json.hooked ? 'hooks 已接入' : 'hooks 未接入（回退到转录推断）';
-  termEl.textContent = json.term ? (json.termAlive ? 'PID ' + json.term : 'GONE') : '--';
-  forcedTag.textContent = json.forced ? '[DBG]' : '';
-  if (json.lastAction) nowEl.textContent = json.lastAction;
+  setText(cliEl, (json.claude ? 'ON' : 'OFF') + (json.hooked ? '*' : ''));
+  setTitle(cliEl, json.hooked ? 'hooks 已接入' : 'hooks 未接入（回退到转录推断）');
+  setText(termEl, json.term ? (json.termAlive ? 'PID ' + json.term : 'GONE') : '--');
+  setText(forcedTag, json.forced ? '[DBG]' : '');
+  if (json.lastAction) setText(nowEl, json.lastAction);
   renderUsage(json.usage);
   renderAlerts(json.alerts);
   renderSessions(json.sessions);
   if (usageOpen) renderUsageView(json.usage);
   firstFrame = false;
+  // Unforced: only re-measured if the panel's structure actually changed. The
+  // frames that DO change it (a new bubble, a row, the page opening) force it.
   schedulePanelSync();
 }
 
@@ -1469,32 +1608,51 @@ const BUBBLES = [
   {act:'op-', label:'-透'},
   {act:'exit', label:'退出', bad:true},
 ];
-function showBubbles(cx, cy){
-  bubblesEl.innerHTML = '';
-  const n = BUBBLES.length;
-  BUBBLES.forEach((b, i) => {
+// Built once and reused. The menu has eight fixed items; rebuilding the buttons
+// (and re-adding eight listeners) on every right-click was work with no changing
+// input. Only their position follows the cursor.
+let bubbleEls = null;
+function buildBubbles(){
+  if (bubbleEls) return bubbleEls;
+  bubbleEls = BUBBLES.map((b) => {
     const el = document.createElement('button');
     el.className = 'bubble' + (b.bad ? ' bad' : '');
     el.textContent = b.label;
+    el.addEventListener('click', (e) => { e.stopPropagation(); bubbleAction(b.act); });
+    return el;
+  });
+  return bubbleEls;
+}
+function showBubbles(cx, cy){
+  const els = buildBubbles();
+  const n = els.length;
+  // `firstOpen` decides whether the spring-in animation runs: re-opening while
+  // already open (a second right-click) only repositions the buttons.
+  const firstOpen = !bubblesEl.classList.contains('show');
+  if (firstOpen) bubblesEl.textContent = '';
+  els.forEach((el, i) => {
     const ang = (Math.PI*2*i/n) - Math.PI/2;
     // 64px, not 56: with eight items a 56px radius puts adjacent 46px circles
     // 43px apart, i.e. overlapping. 64 gives a 49px chord.
     const R = 64;
     const px = cx + Math.cos(ang)*R, py = cy + Math.sin(ang)*R;
     el.style.left = px + 'px'; el.style.top = py + 'px';
-    el.style.transform = 'translate(-50%,-50%) scale(0)';
-    el.addEventListener('click', (e) => { e.stopPropagation(); bubbleAction(b.act); });
-    bubblesEl.appendChild(el);
-    setTimeout(() => { el.style.transform = 'translate(-50%,-50%) scale(1)'; }, 20 + i*40);
+    if (firstOpen) {
+      el.style.transform = 'translate(-50%,-50%) scale(0)';
+      bubblesEl.appendChild(el);
+      setTimeout(() => { el.style.transform = 'translate(-50%,-50%) scale(1)'; }, 20 + i*40);
+    }
   });
   bubblesEl.classList.add('show');
 }
-// Guarded: this runs on every click anywhere in the page, and it used to rebuild
-// the menu's DOM each time even when the menu was not open.
+// The buttons are kept (see buildBubbles); hiding only drops the layer. Removing
+// them from the document is what the `.show` class already does, and re-adding
+// eight nodes on the next open is exactly the churn this avoids.
+// Guarded: this runs on every click anywhere in the page.
 function hideBubbles(){
   if (!bubblesEl.classList.contains('show')) return;
   bubblesEl.classList.remove('show');
-  bubblesEl.innerHTML = '';
+  if (bubbleEls) bubbleEls.forEach((el) => { if (el.parentNode === bubblesEl) bubblesEl.removeChild(el); });
 }
 function bubbleAction(act){
   switch (act) {
@@ -1526,12 +1684,26 @@ makeDraggable(document.querySelector('.statebox'), { skip: isInteractive });
 // regular Resize() stays centre-anchored for the ball<->panel toggle; this one is
 // only used while dragging, and marks the size as user-chosen so syncPanelHeight()
 // never snaps it back (double-click restores auto sizing).
-let gripDrag = null;
+let gripDrag = null, gripFrame = 0, gripLast = null;
+function gripFlush(){
+  gripFrame = 0;
+  if (!gripLast) return;
+  const g = gripLast;
+  gripLast = null;
+  // Only push a size the host does not already have: a pointermove that lands on
+  // the same rounded width/height must not resize the window again.
+  if (g.w === lastResizedW && g.h === lastResizedH) return;
+  lastResizedW = g.w; lastResizedH = g.h;
+  callHost('ResizeKeepTopLeft', g.w, g.h);
+}
+let lastResizedW = -1, lastResizedH = -1;
 function endGrip(){
   if (!gripDrag) return;
   gripDrag = null;
+  if (gripFrame) { cancelAnimationFrame(gripFrame); gripFrame = 0; }
+  gripFlush();
   document.body.classList.remove('resizing');
-  schedulePanelSync(200);
+  schedulePanelSync(200, true);
 }
 gripEl.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
@@ -1546,7 +1718,9 @@ gripEl.addEventListener('pointermove', (e) => {
   manualPanel = true;
   panelW = Math.round(Math.max(PANEL_MIN_W, Math.min(maxPanelW(), gripDrag.w + dx)));
   panelH = Math.round(Math.max(300, Math.min(maxPanelH(), gripDrag.h + dy)));
-  callHost('ResizeKeepTopLeft', panelW, panelH);
+  // Applied on the next frame, not per pointer event (see makeDraggable).
+  gripLast = { w: panelW, h: panelH };
+  if (!gripFrame) gripFrame = requestAnimationFrame(gripFlush);
 });
 gripEl.addEventListener('pointerup', endGrip);
 gripEl.addEventListener('pointercancel', endGrip);
@@ -1556,7 +1730,7 @@ gripEl.addEventListener('dblclick', (e) => {
   panelW = PANEL_W; panelH = PANEL_H;
   callHost('ResizeKeepTopLeft', panelW, panelH);
   toastMsg('面板尺寸已复位');
-  schedulePanelSync(220);
+  schedulePanelSync(220, true);
 });
 
 ball.addEventListener('click', () => { if (!ballDrag.moved()) setMode('panel'); });
@@ -1606,9 +1780,10 @@ uvAlerts.onclick = () => {
 };
 document.querySelectorAll('.uv-tab').forEach((t) => t.addEventListener('click', () => {
   uvTab = t.dataset.tab;
+  usageViewSig = '';        // the tab is part of the signature; a switch must re-render
   document.querySelectorAll('.uv-tab').forEach((x) => x.classList.toggle('on', x === t));
   if (lastState) renderUsageView(lastState.usage);
-  schedulePanelSync();   // today/total hide the session + context rows
+  schedulePanelSync(0, true);   // today/total hide the session + context rows
 }));
 // Double-click = focus the terminal, but only on dead space. Without the guard a
 // double-click on a tab, a toggle or the font buttons also yanked the terminal to
@@ -1639,8 +1814,11 @@ window.addEventListener('pagehide', pageGone);
     if (cfg.theme && THEMES.indexOf(cfg.theme) !== -1) st = cfg.theme;
     if (typeof cfg.fs === 'number') sf = cfg.fs;
   } catch(_){}
-  theme = st; fs = Math.min(FS_MAX, Math.max(FS_MIN, sf));
-  applyTheme(theme); applyFs(fs);
+  // applyTheme/applyFs decide against what is in the DOM, deliberately: they are
+  // also the boot path, and the stored values must be applied even though these
+  // variables already hold them. persistConfig is skipped on this first call
+  // (the server is the source of the values) by the themeReady flag.
+  applyTheme(st); applyFs(sf);
   setMode('ball');                       // start as a compact ball
   syncAlertsToggle();
   render(window.__INIT__ || {});

@@ -429,12 +429,14 @@ function snapshot(ledger, opts) {
   const day = dayKey((opts && opts.now) || Date.now());
   const spark = [];
   const base = (opts && opts.now) || Date.now();
+  // The chart follows the conversation only when the CALLER says it is pinned.
+  // Merely having a session selected is the normal state (there is always a
+  // "current" one); switching the chart on that turned the page's "近 7 天用量"
+  // into one conversation's totals without anything telling the user.
+  const bySession = !!(opts && opts.chartSession) && !!sessionId;
   for (let k = SPARK_DAYS - 1; k >= 0; k--) {
     const key = dayKey(base - k * 86400000);
-    // With a session selected the chart describes THAT conversation — the whole
-    // point of clicking a row is to see its own numbers. Otherwise it stays the
-    // machine-wide 7-day spark it has always been.
-    const a = sessionId ? sessionDayAgg(ledger, sessionId, key) : ledger.days[key];
+    const a = bySession ? sessionDayAgg(ledger, sessionId, key) : ledger.days[key];
     spark.push({ day: key, tokens: a ? a.in + a.out + a.cc + a.cr : 0 });
   }
 

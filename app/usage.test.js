@@ -495,11 +495,14 @@ test('snapshot: with a session selected the chart is that session, not the machi
   const ledger = scan(dir, U.createLedger());
 
   const now = new Date(2026, 8, 14, 18).getTime();
-  const a = U.snapshot(ledger, { session: 'sess-a', now, ready: true });
+  // The chart only follows the conversation when the caller marks it pinned
+  // (chartSession). Merely having a "current" session must keep the machine-wide
+  // chart — otherwise the page silently changes what "近 7 天用量" means.
+  const a = U.snapshot(ledger, { session: 'sess-a', chartSession: true, now, ready: true });
   assert.equal(a.spark[5].tokens, 1000, 'sess-a on the 13th');
   assert.equal(a.spark[6].tokens, 2000, 'sess-a on the 14th — its own, not 2000+5000');
 
-  const b = U.snapshot(ledger, { session: 'sess-b', now, ready: true });
+  const b = U.snapshot(ledger, { session: 'sess-b', chartSession: true, now, ready: true });
   assert.equal(b.spark[5].tokens, 0);
   assert.equal(b.spark[6].tokens, 5000);
 
@@ -507,6 +510,10 @@ test('snapshot: with a session selected the chart is that session, not the machi
   const all = U.snapshot(ledger, { session: null, now, ready: true });
   assert.equal(all.spark[6].tokens, 7000);
   assert.equal(all.spark[5].tokens, 1000);
+
+  // A current-but-not-pinned session still shows the machine-wide chart.
+  const current = U.snapshot(ledger, { session: 'sess-a', now, ready: true });
+  assert.equal(current.spark[6].tokens, 7000);
 });
 
 // Pinning a conversation must not rewrite what "今日" or the alerts measure.

@@ -76,6 +76,9 @@ docs/                  INSTALL / CONFIG / DESIGN / HOST
 - 本次会话与命名：`app/server.js` 的 `pickActiveSession()` / `rememberSessions()` / `activeMeta`；
   标题来自 `app/transcript.js` 的 `parseTail()`（`ai-title`，没有则 `last-prompt`）。**不要在界面里出现「未命名会话」**。
 - 会话行用量：`app/server.js` 的 `sessionUsage()`（读 `ledger.lastBySession`）→ `sessions[].usage`。
+- 面板渲染开销：`pet.html` 的 `setText`/`setTitle`/`setVar` 守卫、各渲染器的签名（`usageViewSignature` 等）、
+  `schedulePanelSync(delay, force)`（只有结构变化才测量高度：计数 + 单行文本长度签名，`panelShape()`）。
+  **改渲染器时不要退回到无条件写 DOM**；拖拽/缩放必须按 rAF 合并。
 - 固定会话：`app/server.js` 的 `pinnedSession` / `resolveUsageSession()` / `liveUsage()`；页面端 `pinSession()`（`pet.html`）。
   `POST /api/usage/session?id=` 固定、`?follow=1` 还原。**告警必须读 `liveUsage()`（最新会话）**，
   不许跟着固定会话走；`snapshot()` 只有在传了 session 时才把 `spark` 换成该会话的每日切片（`sessionDayAgg()`，读 `frec.days`，不需要重建账本）。
