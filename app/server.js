@@ -133,6 +133,10 @@ let activeSession = null;  // transcript the panel is reporting on
 // hooked ones), so a session that is merely paused — or the newest transcript of
 // a fresh morning start — had no title anywhere and showed up as 未命名会话.
 let activeMeta = { title: '', project: '', branch: '' };
+// Which conversation the usage page describes when the user has pinned one.
+// Declared up here because lastUsage is built during module init (below), and a
+// `let` declared further down would be in its temporal dead zone at that point.
+let pinnedSession = null;
 let lastUsage = usageWithSession(usage.snapshot(ledger, { ready: false, now: Date.now() }));
 let alertState = alerts.createState();
 let currentAlerts = [];
@@ -200,18 +204,45 @@ function rememberSessions(list, now) {
 // watching. The ledger knows the session by id (transcript basename); the
 // human-readable name lives on the session row, so attach it here — the page
 // cannot map an opaque uuid to an ai-title on its own.
-function usageWithSession(u) {
-  const s = sessions.find((x) => x.id === activeSession);
+function usageWithSession(u, sessionId) {
+  const sid = sessionId || '';
+  const s = sessions.find((x) => x.id === sid);
+  const meta = sid && sid !== activeSession ? sessionMeta.get(sid) : null;
   return Object.assign({}, u, {
-    sessionId: activeSession || '',
-    sessionTitle: (s && s.title) || activeMeta.title || '',
+    sessionId: sid,
+    sessionTitle: (s && s.title) || (sid === activeSession ? activeMeta.title : '') || (meta && meta.title) || '',
+    pinned: !!(pinnedSession && sid === pinnedSession),
   });
 }
 
-function usageSnapshot() {
+// Which conversation the usage page describes.
+//
+// It used to be walled off from the session list: clicking another row expanded
+// its detail card while "本次会话", the context bar and the 7-day chart kept
+// describing the newest transcript, so the click looked like it did nothing.
+// A pinned session is the user saying "show me THIS one"; it wins until the
+// panel is told to follow the newest again (`follow=1`).
+function resolveUsageSession() {
+  if (pinnedSession && ledger.lastBySession && ledger.lastBySession[pinnedSession]) return pinnedSession;
+  return activeSession;
+}
+
+// `forSession` is only used by /api/usage?session=<id> (a one-off preview).
+// Pinning is what changes the live panel.
+function usageSnapshot(forSession) {
+  const sid = forSession || resolveUsageSession();
+  return usageWithSession(usage.snapshot(ledger, {
+    session: sid, cfg: config.usage, ready: usageReady, now: Date.now(),
+  }), sid);
+}
+
+// The readings the ALERT engine is judged on. Always the live session: pinning
+// an old conversation to look at its numbers must not make the pet announce
+// that old conversation's 90% context as if it were happening now.
+function liveUsage() {
   return usageWithSession(usage.snapshot(ledger, {
     session: activeSession, cfg: config.usage, ready: usageReady, now: Date.now(),
-  }));
+  }), activeSession);
 }
 
 // One pass per interval, sliced so the first full scan never blocks the tick loop.
@@ -580,8 +611,10 @@ async function tick() {
   };
   pet = st.reduce(pet, lastFacts, CFG);
 
+  // The panel follows the pinned session; the alert engine always judges the
+  // live one (see liveUsage).
   lastUsage = usageSnapshot();
-  const ar = alerts.reduce(alertState, lastUsage, now, config.usage);
+  const ar = alerts.reduce(alertState, liveUsage(), now, config.usage);
   alertState = ar.state;
   currentAlerts = ar.alerts;
 
@@ -629,7 +662,11 @@ function stateSig(s) {
   // has to show up here — but only a compact digest of it, or every tick would
   // count as a change and push a frame.
   const u = s.usage || {};
-  const uSig = [u.ready ? 1 : 0, u.total ? u.total.msgs : 0, u.ctx ? u.ctx.tokens : 0].join(',');
+  const uSig = [u.ready ? 1 : 0, u.total ? u.total.msgs : 0, u.ctx ? u.ctx.tokens : 0,
+    u.sessionId || '', u.sessionTitle || '', u.pinned ? 1 : 0,
+    // The chart follows the pinned session, so its numbers belong in the digest
+    // too — otherwise pinning one conversation would push nothing.
+    (u.spark || []).map((d) => d.tokens).join('.')].join(',');
   const aSig = (s.alerts || []).map((a) => a.id + ':' + a.firedAt + ':' + (a.active ? 1 : 0)).join(',');
   // Session ids and states only — an ageMs that ticks every second must not count
   // as a change, or the panel would re-render (and re-push) constantly. lastTs is
@@ -769,7 +806,9 @@ const server = http.createServer((req, res) => {
       return sseHandler(req, res);
     }
     if (req.method === 'GET' && p === '/api/state') { windowSeenAt = Date.now(); return json(res, stateJson()); }
-    if (req.method === 'GET' && p === '/api/usage') return json(res, usageSnapshot());
+    // ?session=<id> is a one-off preview of one conversation's numbers; the live
+    // panel reads whatever is pinned (or the newest session) with no parameter.
+    if (req.method === 'GET' && p === '/api/usage') return json(res, usageSnapshot(q.get('session') || null));
     if (req.method === 'GET' && p === '/api/health') return json(res, { server: true, window: windowActive(), state: pet.state, shutdown: shuttingDown, hooked: hookEnabled });
     if (req.method === 'GET' && p === '/api/window') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end(windowActive() ? '1' : '0'); return; }
 
@@ -807,6 +846,49 @@ const server = http.createServer((req, res) => {
             return json(res, { ok: true, config });
           } catch { return json(res, { ok: false }); }
         });
+      }
+      if (p === '/api/usage/session') {
+        // Pin one conversation into "本次" (the usage page, the context strip and
+        // the 7-day chart follow it), or go back to following the newest with
+        // follow=1. Unknown ids are refused: a typo must not blank the panel.
+        if (q.get('follow') === '1') {
+          pinnedSession = null;
+        } else {
+          const sid = q.get('id') || '';
+          const known = sid && ((ledger.sessions && ledger.sessions[sid])
+            || (ledger.lastBySession && ledger.lastBySession[sid])
+            || sessions.some((s) => s.id === sid));
+          if (!known) return json(res, { ok: false, error: 'unknown session' }, 404);
+          pinnedSession = sid;
+          // The row list only covers the last 45s, so an older transcript that was
+          // just pinned usually has no remembered title. Read its tail once and
+          // remember it — otherwise the panel shows a bare uuid right after the
+          // user clicked a named row.
+          if (!sessionMeta.get(sid) || !sessionMeta.get(sid).title) {
+            try {
+              const hit = transcript.listTranscripts(PROJECTS_DIR)
+                .find((f) => path.basename(f.path, '.jsonl') === sid);
+              if (hit) {
+                // The tail window is the same one the session list uses; a title
+                // is written near the end of every turn, so it is always in it.
+                const parsed = transcript.parseTail(transcript.readTail(hit.path, hit.size, transcript.SESSION_TAIL_BYTES));
+                rememberSessions([{
+                  id: sid,
+                  title: parsed.title || promptTitle(parsed.prompt),
+                  project: parsed.cwd ? path.basename(parsed.cwd) : '',
+                  branch: parsed.branch || '',
+                  mtime: hit.mtimeMs,
+                }], Date.now());
+              }
+            } catch { /* naming is best effort */ }
+          }
+        }
+        lastUsage = usageSnapshot();
+        const ar = alerts.reduce(alertState, liveUsage(), Date.now(), config.usage);
+        alertState = ar.state;
+        currentAlerts = ar.alerts;
+        broadcast(true);
+        return json(res, { ok: true, pinned: pinnedSession, usage: lastUsage });
       }
       if (p === '/api/usage/rescan') {
         if (sweeping) return json(res, { ok: false, error: 'scan in progress' }, 409);

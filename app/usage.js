@@ -231,6 +231,23 @@ function record(ledger, frec, r) {
   if (!prev || r.ts >= prev.ts) ledger.lastBySession[frec.session] = turn;
 }
 
+// One session's usage on one calendar day. A transcript file IS a session (the
+// file name is the session id), and the incremental scan already keeps a per-day
+// slice of every file — so this needs no new ledger field and no ledger rebuild.
+// Older ledgers written before this existed still work: `days` has always been
+// there. Summed across files defensively, in case an id is ever split.
+function sessionDayAgg(ledger, sid, day) {
+  let acc = null;
+  for (const frec of Object.values(ledger.files || {})) {
+    if (frec.session !== sid) continue;
+    const d = frec.days && frec.days[day];
+    if (!d) continue;
+    if (!acc) acc = emptyAgg();
+    addAgg(acc, d);
+  }
+  return acc;
+}
+
 function readRange(file, from, to) {
   const len = to - from;
   if (len <= 0) return '';
@@ -414,7 +431,10 @@ function snapshot(ledger, opts) {
   const base = (opts && opts.now) || Date.now();
   for (let k = SPARK_DAYS - 1; k >= 0; k--) {
     const key = dayKey(base - k * 86400000);
-    const a = ledger.days[key];
+    // With a session selected the chart describes THAT conversation — the whole
+    // point of clicking a row is to see its own numbers. Otherwise it stays the
+    // machine-wide 7-day spark it has always been.
+    const a = sessionId ? sessionDayAgg(ledger, sessionId, key) : ledger.days[key];
     spark.push({ day: key, tokens: a ? a.in + a.out + a.cc + a.cr : 0 });
   }
 
@@ -426,6 +446,11 @@ function snapshot(ledger, opts) {
     ready: !!(opts && opts.ready),
     model: (last && last.model) || (ledger.lastTurn && ledger.lastTurn.model) || '',
     session: bucketOut((sessionId && ledger.sessions[sessionId]) || empty),
+    // Day/heavy and the today tab stay machine-wide even while a session is
+    // pinned: "今日" is about the day, and pinning a conversation must not
+    // rewrite what the alert engine measures. The chart is the one thing that
+    // follows the selection, because a 7-day chart of one conversation is the
+    // question the click asked.
     today: bucketOut(ledger.days[day] || empty),
     total: bucketOut(ledger.total),
     // The last call of the session on screen, for the same reason as the context
@@ -448,7 +473,7 @@ function snapshot(ledger, opts) {
 module.exports = {
   DEFAULT_DIR, LEDGER_VERSION, SPARK_DAYS, RECENT_IDS_MAX, MAX_FILE_BYTES,
   DEFAULT_CTX_WINDOW, ONE_MILLION, CONTEXT_WINDOWS,
-  emptyAgg, addAgg, dayKey, hitPct, fmtTok, windowFor,
+  emptyAgg, addAgg, dayKey, hitPct, fmtTok, windowFor, sessionDayAgg,
   parseLine, ingest, scanOne, createLedger, loadLedger, saveLedger,
   createScanner, snapshot, goneFromDisk,
 };

@@ -477,3 +477,47 @@ test('fmtTok: compact token counts', () => {
   assert.equal(U.fmtTok(1048576), '1M');
   assert.equal(U.fmtTok(1240000), '1.2M');
 });
+
+// ---- per-session chart ------------------------------------------------------
+
+// The 7-day chart under the usage page used to be machine-wide no matter which
+// conversation was selected, so clicking another session row could not change it.
+test('snapshot: with a session selected the chart is that session, not the machine', () => {
+  const { dir, file } = tmpDir();
+  const other = path.join(path.dirname(file), 'sess-b.jsonl');
+  const d1 = new Date(2026, 8, 13, 12).getTime();
+  const d2 = new Date(2026, 8, 14, 12).getTime();
+  fs.writeFileSync(file, [
+    line(d1, 'a1', U_(1000, 0), 'claude-sonnet-4-5'),
+    line(d2, 'a2', U_(2000, 0), 'claude-sonnet-4-5'),
+  ].join('\n') + '\n');
+  fs.writeFileSync(other, line(d2, 'b1', U_(5000, 0), 'claude-sonnet-4-5') + '\n');
+  const ledger = scan(dir, U.createLedger());
+
+  const now = new Date(2026, 8, 14, 18).getTime();
+  const a = U.snapshot(ledger, { session: 'sess-a', now, ready: true });
+  assert.equal(a.spark[5].tokens, 1000, 'sess-a on the 13th');
+  assert.equal(a.spark[6].tokens, 2000, 'sess-a on the 14th — its own, not 2000+5000');
+
+  const b = U.snapshot(ledger, { session: 'sess-b', now, ready: true });
+  assert.equal(b.spark[5].tokens, 0);
+  assert.equal(b.spark[6].tokens, 5000);
+
+  // No session -> the machine-wide chart, exactly as before.
+  const all = U.snapshot(ledger, { session: null, now, ready: true });
+  assert.equal(all.spark[6].tokens, 7000);
+  assert.equal(all.spark[5].tokens, 1000);
+});
+
+// Pinning a conversation must not rewrite what "今日" or the alerts measure.
+test('snapshot: the today bucket stays machine-wide when a session is selected', () => {
+  const { dir, file } = tmpDir();
+  const other = path.join(path.dirname(file), 'sess-b.jsonl');
+  const now = new Date(2026, 8, 14, 12).getTime();
+  fs.writeFileSync(file, line(now, 'a', U_(100, 0), 'claude-sonnet-4-5') + '\n');
+  fs.writeFileSync(other, line(now + 1000, 'b', U_(900, 0), 'claude-sonnet-4-5') + '\n');
+  const ledger = scan(dir, U.createLedger());
+  const s = U.snapshot(ledger, { session: 'sess-a', now: now + 2000, ready: true });
+  assert.equal(s.today.in, 1000, 'the day is the day, whichever conversation is pinned');
+  assert.equal(s.session.in, 100, 'the session bucket is the pinned one');
+});

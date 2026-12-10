@@ -77,7 +77,7 @@
 | `GET /api/state` | `{state, since, tool, long, lastActivity, ageMs, claude, hooked, term, termAlive, forced, lastAction, error, shutdown, runtime, usage, alerts, sessions, procs, ts}` |
 | `GET /api/health` | `{server, window, state, shutdown, hooked}` |
 | `GET /api/window` | `1` / `0`（桌宠窗是否存活，幂等判断用） |
-| `GET /api/usage` | 完整用量快照（本次/今日/累计/上下文/近 7 日），见下 |
+| `GET /api/usage` | 完整用量快照（本次/今日/累计/上下文/近 7 日），见下；`?session=<id>` 预览指定会话（不改变面板） |
 | `POST /event` | **hook 事件入口**，body 为 Claude Code 原样 JSON |
 | `POST /api/open` | 重新打开桌宠窗 |
 | `POST /api/focus` | 激活 claude 终端 |
@@ -85,6 +85,8 @@
 | `POST /api/debug?state=X` | 强制状态 `X`（`auto` 恢复自动） |
 | `POST /api/debug?cycle=1` | 在 `auto→offline→idle→thinking→working→awaiting→done→error` 间循环 |
 | `POST /api/config {theme,fs,usage}` | 保存 UI 与告警配置到 `app/config.json`；`usage` 逐键白名单 + 区间 clamp，只写传了的键 |
+| `POST /api/usage/session?id=<id>` | 把该会话固定为「本次」：用量页、上下文瘦条、7 日柱状图都跟着它 |
+| `POST /api/usage/session?follow=1` | 取消固定，跟随最新会话 |
 | `POST /api/usage/rescan` | 丢弃账本重算（删过转录、或数字明显不对时用；扫描中返回 409） |
 | `POST /api/exit` | 关闭桌宠并退出服务（终端不动） |
 | `GET /gifs/<file>` | 状态 GIF |
@@ -124,7 +126,8 @@
 | `session` / `today` / `total` / `recent` | `{in, out, cc, cr, msgs, input, hit}`；`input = in+cc+cr`（真正发给模型的量），`hit` 是缓存命中率 |
 | `ctx` | `{tokens, window, pct, over}`；`tokens` 是**当前会话最后一次** assistant 响应的 `in+cc+cr+out`（当前上下文占用），不是累计；`over` 表示读数超过模型真实窗口 |
 | `lastTurn` | **当前会话**最后一次调用的明细；没有当前会话时为 `null` |
-| `spark` | 近 7 日 `[{day, tokens}]`，末项是今天 |
+| `spark` | 近 7 日 `[{day, tokens}]`，末项是今天。**固定了会话时是那个会话自己的每日用量**，否则是全机用量 |
+| `sessionId` / `sessionTitle` / `pinned` | 「本次」指向哪个会话、它的名字、是不是用户手动固定的 |
 | `ready` | 首次全量扫完前为 `false`，面板显示 `…` |
 
 **上下文窗口**按模型前缀匹配（`app/usage.js` 的 `CONTEXT_WINDOWS`）：当前 Claude 5 全系（Opus 5 系列、Sonnet 5 系列、Haiku 5、Fable、Mythos）是 **1M**，
@@ -133,6 +136,11 @@ Opus/Sonnet/Haiku 4.x 及更早是 200k；模型名带 `[1m]` 标记直接按 1M
 读数超过窗口时**分母保持真实窗口**、百分数封顶 100，并置 `ctx.over`（告警照常触发）——旧版本会把分母抬到实测值，
 把「1M 模型用了 269k」显示成 `269.4k / 269.4k · 100%`，这就是首次打开误报「上下文已满」的来由。
 另外**没有当前会话就没有上下文**（0），不会拿全局最后一次调用顶替。
+
+**固定会话**：在面板里点任一会话行 = 把它固定成「本次」（同时在展开卡里看它的上下文与用量）；
+用量页「本次会话」右侧出现「跟随最新」按钮，点它回到跟随最新对话。
+固定只影响展示——**告警引擎永远按最新会话判断**，看旧会话的数字不会让桌宠替它报「上下文将满」；
+「今日」「累计」也保持全机口径，只有柱状图跟随固定会话（图注会写「该会话近 7 天」）。
 
 不显示金额：本项目不内置任何价目表，模型名与单价因代理/第三方网关而异，猜一个数字不如不给。
 
@@ -226,7 +234,8 @@ node app\hooks.js remove                         :: 摘除（只删带 notify.cm
 所以"进程 ↔ 会话"无法可靠对应，本项目不做这种假装。会话存活由转录 + hooks 判定；
 进程数单独暴露（`/api/state` 的 `procs`），**如果它大于会话数，说明有会话没被追踪到**，这是可见的而不是被藏起来的。
 
-`stateJson().sessions[]` 字段：`{id, title, project, branch, state, tool, ageMs, hooked}`。
+`stateJson().sessions[]` 字段：`{id, title, project, branch, state, tool, ageMs, hooked, lastText, lastUser, lastTs, usage}`；
+`usage = {model, tokens, window, pct, over, input, out}` 是**该会话自己**的上下文与累计用量（展开详情卡显示）。
 
 ## 用量瘦条
 

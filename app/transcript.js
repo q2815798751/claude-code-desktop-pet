@@ -347,7 +347,7 @@ function reset() { cache = null; sessionCache.clear(); }
 function sessionCacheSize() { return sessionCache.size; }
 
 module.exports = {
-  snapshot, snapshotAll, reset, newestTranscript, listTranscripts, parseTail, errorOf, classify,
+  snapshot, snapshotAll, reset, newestTranscript, listTranscripts, parseTail, errorOf, classify, readTail,
   sessionCacheSize,
   DEFAULT_DIR, TAIL_BYTES, SESSION_TAIL_BYTES, SESSION_MAX_AGE_MS, SESSION_LIMIT, ERROR_WINDOW_MS,
 };

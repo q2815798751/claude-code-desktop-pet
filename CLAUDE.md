@@ -76,6 +76,9 @@ docs/                  INSTALL / CONFIG / DESIGN / HOST
 - 本次会话与命名：`app/server.js` 的 `pickActiveSession()` / `rememberSessions()` / `activeMeta`；
   标题来自 `app/transcript.js` 的 `parseTail()`（`ai-title`，没有则 `last-prompt`）。**不要在界面里出现「未命名会话」**。
 - 会话行用量：`app/server.js` 的 `sessionUsage()`（读 `ledger.lastBySession`）→ `sessions[].usage`。
+- 固定会话：`app/server.js` 的 `pinnedSession` / `resolveUsageSession()` / `liveUsage()`；页面端 `pinSession()`（`pet.html`）。
+  `POST /api/usage/session?id=` 固定、`?follow=1` 还原。**告警必须读 `liveUsage()`（最新会话）**，
+  不许跟着固定会话走；`snapshot()` 只有在传了 session 时才把 `spark` 换成该会话的每日切片（`sessionDayAgg()`，读 `frec.days`，不需要重建账本）。
 - 告警规则：`app/alerts.js` 的 `RULES` / `reduce()`（边沿 + 冷却）/ `sanitize()`（配置白名单与 clamp）。
 - 面板拖动区：`app/pet.html` 的 `makeDraggable()`（球 + `.header` + `.statebox`）。
 - API 说明：见 `docs/CONFIG.md`。
