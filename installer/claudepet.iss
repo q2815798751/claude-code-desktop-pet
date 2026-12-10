@@ -56,6 +56,10 @@ Source: "{#Root}\uninstall.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\install.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\check-env.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\check-env.js"; DestDir: "{app}"; Flags: ignoreversion
+; hooks-setup.bat is EXECUTED by [Run] and [UninstallRun] below. It used to be
+; missing from this list, so the hook step silently did nothing and uninstall
+; left the hooks pointing at a deleted directory.
+Source: "{#Root}\hooks-setup.bat"; DestDir: "{app}"; Flags: ignoreversion
 ; --- docs / readme ---
 Source: "{#Root}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -73,7 +77,7 @@ Filename: "{app}\start-both.bat"; Description: "{cm:LaunchProgram,ClaudePet}"; F
 
 [UninstallRun]
 ; take them back out - only the entries carrying the notify.cmd marker
-Filename: "{app}\hooks-setup.bat"; Parameters: "remove"; Flags: runhidden waituntilterminated
+Filename: "{app}\hooks-setup.bat"; Parameters: "remove"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveClaudePetHooks"
 
 [Code]
 var
