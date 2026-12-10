@@ -264,3 +264,18 @@ test('snapshotAll: a caller-supplied file list skips its own directory walk', ()
   const out = T.snapshotAll({ dir: root, now: T0 + 10, files, force: true });
   assert.equal(out[0].id, 'shared');
 });
+
+// The headline session's identity comes from the same tail parse, so a transcript
+// that is only PAUSED (out of the 45s session list) can still be named in the
+// usage page instead of surfacing as 未命名会话.
+test('snapshot: the newest transcript carries its own title and cwd', () => {
+  const { root, file } = tmpProjectNamed('head');
+  write(file, [
+    metaLine(aiTitle('桌宠面板优化')),
+    JSON.stringify(withMeta(T0, 'user')),
+  ]);
+  fs.utimesSync(file, new Date(T0), new Date(T0));
+  const out = T.snapshot({ dir: root, now: T0 + 60000, force: true });
+  assert.equal(out.title, '桌宠面板优化');
+  assert.equal(out.cwd, path.join('C:\\', 'work', 'proj-a'));
+});

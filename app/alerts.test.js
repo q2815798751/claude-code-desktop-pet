@@ -199,3 +199,12 @@ test('sanitize: junk input yields the defaults', () => {
   assert.deepEqual(A.sanitize(null), A.DEFAULT_CFG);
   assert.deepEqual(A.sanitize('nope'), A.DEFAULT_CFG);
 });
+
+// A reading beyond the model's real window must still alert. pct is pinned at
+// 100 for that case, which is exactly why `over` exists: without it the code
+// could not tell "at the line" from "past the window".
+test('ctx.crit: an over-window reading fires even at the very same pct', () => {
+  const u = blank({ ctx: { tokens: 1200000, window: 1000000, pct: 100, over: true } });
+  const { seen } = drive([{ t: T0, u }], {});
+  assert.deepEqual(seen[0].map((a) => a.id), ['ctx.crit']);
+});

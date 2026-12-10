@@ -72,6 +72,10 @@ docs/                  INSTALL / CONFIG / DESIGN / HOST
   `app/server.js` 的 `buildSessions()` 负责状态归类与空闲过滤。
 - 工具中文名：`app/server.js` 的 `TOOL_LABELS` 与 `app/pet.html` 的 `TOOL_CN`（**两处要一致**）。
 - 用量账本：`app/usage.js` 的 `createScanner()` / `scanOne()` / `snapshot()`；去重与水位线都在 `ingest()`。
+  `windowFor()` 决定分母：已知模型按 1M/200k 表，非默认 `ctxWindow` 一键覆盖；超窗只置 `ctx.over`，**绝不抬分母**。
+- 本次会话与命名：`app/server.js` 的 `pickActiveSession()` / `rememberSessions()` / `activeMeta`；
+  标题来自 `app/transcript.js` 的 `parseTail()`（`ai-title`，没有则 `last-prompt`）。**不要在界面里出现「未命名会话」**。
+- 会话行用量：`app/server.js` 的 `sessionUsage()`（读 `ledger.lastBySession`）→ `sessions[].usage`。
 - 告警规则：`app/alerts.js` 的 `RULES` / `reduce()`（边沿 + 冷却）/ `sanitize()`（配置白名单与 clamp）。
 - 面板拖动区：`app/pet.html` 的 `makeDraggable()`（球 + `.header` + `.statebox`）。
 - API 说明：见 `docs/CONFIG.md`。

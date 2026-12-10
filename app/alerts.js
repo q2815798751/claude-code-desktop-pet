@@ -20,7 +20,10 @@ const DEFAULT_CFG = {
   cacheMinInput: 50000,
   dayTokWarn: 2000000,     // tokens in one calendar day
   spikeTokWarn: 500000,    // tokens added within SPIKE_WINDOW_MS
-  ctxWindow: 200000,       // assumed context window for an unrecognised model
+  // Only used for a model the window table does not know. The value here is the
+  // DESIGN DEFAULT; a differing value in config.json overrides the model table
+  // too (a relay/proxy model with a 1M window), see usage.windowFor().
+  ctxWindow: 200000,
   cooldownMs: 600000,
 };
 
@@ -36,7 +39,10 @@ const CRIT_COOLDOWN_MS = 1800000;
 const RULES = [
   {
     id: 'ctx.crit', level: 'crit', title: '上下文将满',
-    test: (u, c) => u.ctx.tokens > 0 && u.ctx.pct >= c.ctxCritPct,
+    // `over` means the reading exceeded the model's real window (a wrong setting
+    // or a relay model). Only then may a tokens>0 reading count with pct pinned
+    // at 100 — pct alone can no longer express "beyond the window".
+    test: (u, c) => u.ctx.tokens > 0 && (u.ctx.pct >= c.ctxCritPct || u.ctx.over === true),
     detail: (u) => '已用 ' + fmtTok(u.ctx.tokens) + ' / ' + fmtTok(u.ctx.window) + ' · ' + u.ctx.pct + '%',
   },
   {

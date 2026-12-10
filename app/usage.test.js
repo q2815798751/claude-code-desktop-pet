@@ -303,8 +303,8 @@ test('recent window is capped at the last 20 calls', () => {
 test('snapshot: the context reading is the last turn, not a running total', () => {
   const { dir, file } = tmpDir();
   fs.writeFileSync(file, [
-    line(T0, 'a', U_(10, 1)),
-    line(T0 + 1, 'b', U_(100, 50, 20, 3000)),   // last turn: 100+20+3000 in, 50 out
+    line(T0, 'a', U_(10, 1), 'claude-sonnet-4-5'),   // 200k model: the historical default
+    line(T0 + 1, 'b', U_(100, 50, 20, 3000), 'claude-sonnet-4-5'),   // last turn: 100+20+3000 in, 50 out
   ].join('\n') + '\n');
   const ledger = scan(dir, U.createLedger());
   const s = U.snapshot(ledger, { session: 'sess-a', now: T0 + 2, ready: true });
@@ -333,15 +333,78 @@ test('snapshot: context follows the SELECTED session, not the newest file', () =
   assert.equal(c.ctx.tokens, 0);
 });
 
-// A configured window smaller than reality (proxy models, a wrong setting) must
-// clamp at 100% rather than render 1370%.
-test('snapshot: an overflowed context widens the window instead of exceeding 100%', () => {
+// A reading beyond the window (proxy model, a wrong setting) must clamp at 100%
+// and be FLAGGED — not silently re-denominate. Widening the window to the
+// measurement turned "1M model, 269k used" into "269k / 269k, 100% full" and fired
+// the context alert on every first open of the day.
+test('snapshot: an over-window reading clamps at 100% and sets `over`, keeping the real window', () => {
   const { dir, file } = tmpDir();
-  fs.writeFileSync(file, line(T0, 'a', U_(10, 500000)) + '\n');
+  fs.writeFileSync(file, line(T0, 'a', U_(10, 500000), 'claude-sonnet-4-5') + '\n');
   const ledger = scan(dir, U.createLedger());
   const s = U.snapshot(ledger, { session: 'sess-a', now: T0 + 1, ready: true });
+  assert.equal(s.ctx.window, 200000, 'the window is what the model has, not what was used');
   assert.equal(s.ctx.pct, 100);
-  assert.equal(s.ctx.window, s.ctx.tokens);
+  assert.equal(s.ctx.over, true);
+
+  // ...and an in-window reading is not flagged.
+  const { dir: d2, file: f2 } = tmpDir();
+  fs.writeFileSync(f2, line(T0, 'a', U_(10, 1000), 'claude-sonnet-4-5') + '\n');
+  const l2 = scan(d2, U.createLedger());
+  const s2 = U.snapshot(l2, { session: 'sess-a', now: T0 + 1, ready: true });
+  assert.equal(s2.ctx.over, false);
+});
+
+// The 1M-only rule: a 269k turn on a 1M model is 27%, not "full". This is the
+// exact reading that was reported as 上下文已满 on first open.
+test('windowFor: the current Claude 5 family is 1M', () => {
+  assert.equal(U.windowFor('claude-opus-5', U.DEFAULT_CTX_WINDOW), 1000000);
+  assert.equal(U.windowFor('claude-opus-5[1m]', U.DEFAULT_CTX_WINDOW), 1000000);
+  assert.equal(U.windowFor('claude-opus-5-5', U.DEFAULT_CTX_WINDOW), 1000000);
+  assert.equal(U.windowFor('claude-sonnet-5-5', U.DEFAULT_CTX_WINDOW), 1000000);
+  assert.equal(U.windowFor('claude-sonnet-5', U.DEFAULT_CTX_WINDOW), 1000000);
+  assert.equal(U.windowFor('claude-haiku-5-5', U.DEFAULT_CTX_WINDOW), 1000000);
+  assert.equal(U.windowFor('claude-fable-5-2', U.DEFAULT_CTX_WINDOW), 1000000);
+  assert.equal(U.windowFor('deepseek-v4.1-flash[1m]', U.DEFAULT_CTX_WINDOW), 1000000);
+  // longer prefixes must win over shorter ones
+  assert.equal(U.windowFor('claude-opus-4-5', U.DEFAULT_CTX_WINDOW), 200000);
+  assert.equal(U.windowFor('claude-haiku-4-5', U.DEFAULT_CTX_WINDOW), 200000);
+  // a relay model with no marker falls back to the configured default
+  assert.equal(U.windowFor('deepseek-v4.1-flash', 1048576), 1048576);
+});
+
+// config.json's ctxWindow is the machine's own statement about its relay/plan and
+// must outrank the built-in table — the old code ignored it for every known model,
+// so "ctxWindow: 1048576" kept measuring against 200k.
+test('windowFor: a non-default configured window overrides the model table', () => {
+  assert.equal(U.windowFor('claude-opus-5', 1048576), 1048576);
+  assert.equal(U.windowFor('claude-sonnet-5', 400000), 400000);
+  // the design default (identical to the table's floor) does not override
+  assert.equal(U.windowFor('claude-opus-5', 200000), 1000000);
+  // ...but it is still the fallback for an unknown model
+  assert.equal(U.windowFor('relay-model', 200000), 200000);
+});
+
+// A 269k reading on claude-opus-5 is the reported symptom; pin the arithmetic.
+test('snapshot: 269k on claude-opus-5 is 27% of 1M, never 100%', () => {
+  const { dir, file } = tmpDir();
+  fs.writeFileSync(file, line(T0, 'a', U_(0, 0, 0, 269362), 'claude-opus-5') + '\n');
+  const ledger = scan(dir, U.createLedger());
+  const s = U.snapshot(ledger, { session: 'sess-a', now: T0 + 1, ready: true });
+  assert.equal(s.ctx.window, 1000000);
+  assert.equal(s.ctx.pct, 27);
+  assert.equal(s.ctx.over, false);
+});
+
+// With no session selected there is no context to report. Borrowing the global
+// last turn is what made a morning start show an arbitrary old conversation.
+test('snapshot: no session means no context, not the global last turn', () => {
+  const { dir, file } = tmpDir();
+  fs.writeFileSync(file, line(T0, 'a', U_(0, 0, 0, 269362), 'claude-opus-5') + '\n');
+  const ledger = scan(dir, U.createLedger());
+  const s = U.snapshot(ledger, { session: null, now: T0 + 1, ready: true });
+  assert.equal(s.ctx.tokens, 0);
+  assert.equal(s.ctx.pct, 0);
+  assert.equal(s.lastTurn, null, '“本次输出” must not be another session’s turn');
 });
 
 test('snapshot: cache hit rate and the input total', () => {

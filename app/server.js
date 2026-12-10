@@ -128,9 +128,73 @@ let usageReady = false;    // true once a full pass has completed
 let usageDirty = false;    // something changed since the last save
 let sweeping = false;      // a sliced pass is in flight
 let activeSession = null;  // transcript the panel is reporting on
+// The headline session's title, read from its own transcript. buildSessions()
+// cannot supply it: that list only holds sessions written in the last 45s (plus
+// hooked ones), so a session that is merely paused — or the newest transcript of
+// a fresh morning start — had no title anywhere and showed up as 未命名会话.
+let activeMeta = { title: '', project: '', branch: '' };
 let lastUsage = usageWithSession(usage.snapshot(ledger, { ready: false, now: Date.now() }));
 let alertState = alerts.createState();
 let currentAlerts = [];
+// Remembered ai-title / project / branch per session id. buildSessions() only
+// returns sessions written in the last 45s (+ hooked ones), but "本次会话" must
+// still be able to NAME the session the panel is reporting on after it has been
+// reading an old transcript — before this, that case was labelled 未命名会话 and
+// the user could not tell which conversation the numbers belonged to.
+const sessionMeta = new Map(); // id -> { title, project, branch, mtime }
+const META_KEEP_MS = 24 * 60 * 60 * 1000;
+
+// Last-resort name for a session Claude Code has not titled yet: the opening of
+// its newest prompt. The real ai-title appears a turn or two in; until then the
+// panel should say what the conversation is about rather than carry a uuid.
+function promptTitle(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return '';
+  return t.length > 24 ? t.slice(0, 23).trimEnd() + '…' : t;
+}
+
+// Which transcript is "this conversation"? For DISPLAY only (title, id): the
+// measurement itself is guarded in usage.snapshot(), which no longer borrows a
+// stale session's last turn.
+//
+// It used to be unconditionally the newest .jsonl, and that was half of the
+// "context is full on first open" bug: at the start of the day the newest file
+// was yesterday's last session, and the panel presented its final turn as the
+// live context. The id is still that file — the panel has always described the
+// latest conversation — but it is now labelled by its real ai-title, and a stale
+// one is never allowed to supply a reading (see usage.snapshot).
+function pickActiveSession(now, files) {
+  let newest = null;
+  for (const f of files) {
+    if (!newest || f.mtimeMs > newest.mtimeMs) newest = f;
+  }
+  return newest ? path.basename(newest.path, '.jsonl') : null;
+}
+
+function rememberSessions(list, now) {
+  for (const s of list) {
+    const prev = sessionMeta.get(s.id);
+    sessionMeta.set(s.id, {
+      title: s.title || (prev && prev.title) || promptTitle(s.title || s.lastUser || '') || '',
+      project: s.project || (prev && prev.project) || '',
+      branch: s.branch || (prev && prev.branch) || '',
+      mtime: Math.max(now, s.mtime || 0),
+    });
+  }
+  // The headline session may not be in `list` at all (idle > 45s, or already
+  // filtered out). Its identity is tracked separately so the panel still names
+  // it, and so it is dropped the moment a different session takes the headline.
+  const head = sessions.find((x) => x.id === activeSession);
+  const cur = activeSession ? sessionMeta.get(activeSession) : null;
+  activeMeta = {
+    title: (head && head.title) || (cur && cur.title) || '',
+    project: (head && head.project) || (cur && cur.project) || '',
+    branch: (head && head.branch) || (cur && cur.branch) || '',
+  };
+  for (const [id, m] of sessionMeta) {
+    if (now - m.mtime > META_KEEP_MS) sessionMeta.delete(id);
+  }
+}
 
 // "本次" in the usage page means the conversation the panel is currently
 // watching. The ledger knows the session by id (transcript basename); the
@@ -140,7 +204,7 @@ function usageWithSession(u) {
   const s = sessions.find((x) => x.id === activeSession);
   return Object.assign({}, u, {
     sessionId: activeSession || '',
-    sessionTitle: (s && s.title) || '',
+    sessionTitle: (s && s.title) || activeMeta.title || '',
   });
 }
 
@@ -362,6 +426,30 @@ function sessionState(s, now) {
   return 'idle';
 }
 
+// Per-session usage for the expandable row: context = that session's own last
+// call, window from its own model. The ledger already tracks a last call per
+// session (lastBySession); this is the same reading the usage page shows, only
+// hung on the row so "click the conversation, see its context and tokens" holds
+// for every conversation and not just the headline one.
+function sessionUsage(id) {
+  const last = (ledger.lastBySession && ledger.lastBySession[id]) || null;
+  const agg = (ledger.sessions && ledger.sessions[id]) || null;
+  const tokens = last ? last.in + last.cc + last.cr + last.out : 0;
+  const model = (last && last.model) || '';
+  let win = usage.windowFor(model, (config.usage && config.usage.ctxWindow) || usage.DEFAULT_CTX_WINDOW);
+  const over = tokens > win;
+  return {
+    model,
+    tokens,
+    window: win,
+    pct: win ? Math.min(100, Math.round((tokens / win) * 100)) : 0,
+    over,
+    // Everything sent to the model by this conversation, and what it produced.
+    input: agg ? agg.in + agg.cc + agg.cr : 0,
+    out: agg ? agg.out : 0,
+  };
+}
+
 function buildSessions(list, now) {
   const out = [];
   for (const s of list) {
@@ -373,7 +461,10 @@ function buildSessions(list, now) {
     // ai-title is the human name Claude Code writes for a conversation. Without
     // one, fall back to the project plus a short id — the random English slug
     // ("functional-dazzling-thompson") is unreadable in a 320px row.
+    const meta = sessionMeta.get(s.id);
     const title = s.title
+      || (meta && meta.title)
+      || promptTitle(s.lastUser)
       || (s.project ? s.project + ' · ' + s.id.slice(0, 4) : '')
       || s.slug
       || ('会话 ' + s.id.slice(0, 4));
@@ -391,6 +482,7 @@ function buildSessions(list, now) {
       lastText: s.lastText || '',
       lastUser: s.lastUser || '',
       lastTs: s.lastTs || 0,
+      usage: sessionUsage(s.id),
     });
   }
   return out;
@@ -446,8 +538,24 @@ async function tick() {
   // One walk of the projects tree per tick, shared by both readers.
   const files = transcript.listTranscripts(PROJECTS_DIR);
   const snap = transcript.snapshot({ now, files });
-  if (snap.path) activeSession = path.basename(snap.path, '.jsonl');
-  sessions = buildSessions(transcript.snapshotAll({ now, files }), now);
+  activeSession = pickActiveSession(now, files);
+  const allSessions = transcript.snapshotAll({ now, files });
+  sessions = buildSessions(allSessions, now);
+  rememberSessions(allSessions, now);
+  // The newest transcript's own identity also feeds the headline name, so the
+  // first tick after a restart already has a title for it (the 45s list may not).
+  if (snap.path && activeSession && path.basename(snap.path, '.jsonl') === activeSession) {
+    const prev = sessionMeta.get(activeSession) || {};
+    const word = {
+      title: snap.title || prev.title || promptTitle(snap.prompt) || '',
+      slug: snap.slug || '',
+      project: snap.cwd ? path.basename(snap.cwd) : (prev.project || ''),
+      branch: prev.branch || '',
+      mtime: now,
+    };
+    sessionMeta.set(activeSession, word);
+    if (!activeMeta.title) activeMeta = { title: word.title, project: word.project, branch: word.branch };
+  }
   const activity = currentActivity(snap, now);
   const actTs = Math.max(snap.mtime, lastHookAt, snap.msg ? snap.msg.ts : 0);
   if (actTs) lastActivity = actTs;
@@ -527,7 +635,11 @@ function stateSig(s) {
   // as a change, or the panel would re-render (and re-push) constantly. lastTs is
   // the newest assistant/user message, so the detail card's "最新反馈" refreshes
   // even when the phase and tool name stayed the same.
-  const sSig = (s.sessions || []).map((x) => x.id + ':' + x.state + ':' + x.tool + ':' + (x.lastTs || 0)).join(',');
+  // Sessions carry their own usage now, so a per-session context reading must be
+  // part of the signature — otherwise a row's numbers would only refresh when
+  // some other field happened to change.
+  const sSig = (s.sessions || []).map((x) => x.id + ':' + x.state + ':' + x.tool + ':' + (x.lastTs || 0)
+    + ':' + (x.usage ? x.usage.tokens + '/' + x.usage.window : '')).join(',');
   return [s.state, s.tool, s.long, s.claude, s.hooked, s.termAlive, s.lastAction, s.error,
     s.shutdown, s.forced, uSig, aSig, sSig, s.procs].join('|');
 }

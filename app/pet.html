@@ -961,11 +961,14 @@ function renderUsageView(u){
   uvMsgs.textContent = String(b.msgs || 0);
 
   // Only the session tab has a conversation to name; today/total are aggregates.
+  // "未命名会话" used to appear whenever the title lookup missed, which told the
+  // user neither which conversation nor whether one existed. A real session id
+  // always gets a real label; only the genuinely idle case says there is none.
   const sid = u.sessionId || '';
   uvWhoRow.hidden = uvTab !== 'session';
   if (uvTab === 'session'){
-    uvWho.textContent = u.sessionTitle || (sid ? '未命名会话' : '暂无活动会话');
-    uvSid.textContent = sid ? sid.slice(0, 8) : '';
+    uvWho.textContent = u.sessionTitle || (sid ? '会话 ' + sid.slice(0, 8) : '暂无活动会话');
+    uvSid.textContent = u.sessionTitle && sid ? sid.slice(0, 8) : '';
     const tip = (u.sessionTitle ? u.sessionTitle + '\n' : '') + (sid ? '会话 ID：' + sid : '未识别到当前会话');
     uvWho.title = tip;
     uvWhoRow.title = tip;
@@ -1148,6 +1151,16 @@ function buildSessionDetail(s){
   add('项目', s.project || '—');
   if (s.branch) add('分支', s.branch);
   add('状态', sessionAgeText(s), true);
+  // Per-conversation usage. Clicking a row is the way to ask "how big is THIS
+  // conversation's context / how much has it cost" — before this the numbers only
+  // existed for whichever session happened to be the headline one.
+  const us = s.usage || {};
+  if (us.tokens || us.input) {
+    add('上下文', fmtTok(us.tokens || 0) + ' / ' + fmtTok(us.window || 0)
+      + ' · ' + (us.pct || 0) + '%');
+    add('用量', '↑' + fmtTok(us.input || 0) + ' ↓' + fmtTok(us.out || 0));
+    if (us.model) add('模型', modelText(us.model));
+  }
   d.appendChild(meta);
 
   const msg = document.createElement('div');
@@ -1212,7 +1225,9 @@ function renderSessions(list){
   const limit = sessionsAll ? all.length : SESSION_MAX_ROWS;
   const arr = all.slice(0, limit);
   const extra = all.length - arr.length;
-  const sig = arr.map((s) => s.id + '|' + s.state + '|' + s.tool + '|' + s.title + '|' + (s.lastTs || 0)).join('~')
+  const sig = arr.map((s) => s.id + '|' + s.state + '|' + s.tool + '|' + s.title + '|' + (s.lastTs || 0)
+    + '|' + (s.usage ? (s.usage.tokens || 0) + '/' + (s.usage.window || 0) + '/' + (s.usage.input || 0) : ''))
+    .join('~')
     + '#' + extra + '#' + (sessionsAll ? 1 : 0) + '#' + (openSessionId || '');
   if (sig === sessionSig) {
     // same shape: only the ages moved. This also keeps the expanded card's

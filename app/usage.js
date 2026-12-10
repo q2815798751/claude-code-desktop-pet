@@ -35,13 +35,27 @@ const MAX_FILE_BYTES = 200 * 1024 * 1024; // a transcript bigger than this is re
 const SPARK_DAYS = 7;
 const RECENT_CALLS = 20;          // rolling window behind the cache-hit alert
 
-// Context windows, longest prefix match. Unknown models fall back to cfg.ctxWindow.
+// Context windows, longest prefix match. Only windows that are a FACT belong
+// here: the whole current Claude 5 family is 1M, and 200k is the floor for the
+// older ones. Getting this table wrong is not cosmetic — a 1M model listed at
+// 200k turns a normal 269k reading into "100% full" and fires the context alert.
+// A cfg.ctxWindow that differs from the default outranks this table (see
+// windowFor); that is how a relay/proxy model gets its real window.
+const DEFAULT_CTX_WINDOW = 200000;
+const ONE_MILLION = 1000000;
 const CONTEXT_WINDOWS = [
-  ['claude-opus', 200000],
-  ['claude-sonnet', 200000],
-  ['claude-haiku', 200000],
-  ['claude-fable', 200000],
-  ['claude-mythos', 200000],
+  ['claude-fable', ONE_MILLION],
+  ['claude-mythos', ONE_MILLION],
+  ['claude-opus-5', ONE_MILLION],
+  ['claude-opus-4-8', ONE_MILLION],
+  ['claude-opus-4-7', ONE_MILLION],
+  ['claude-opus-4-6', ONE_MILLION],
+  ['claude-sonnet-5', ONE_MILLION],
+  ['claude-sonnet-4-6', ONE_MILLION],
+  ['claude-haiku-5', ONE_MILLION],
+  ['claude-opus', DEFAULT_CTX_WINDOW],
+  ['claude-sonnet', DEFAULT_CTX_WINDOW],
+  ['claude-haiku', DEFAULT_CTX_WINDOW],
 ];
 
 function num(v) {
@@ -352,14 +366,30 @@ function bucketOut(a) {
   };
 }
 
+// `[1m]` in a model id is Claude Code's marker that the 1M beta is on — the model
+// may be a relay alias with no table entry at all, so honour the marker first.
 function windowFor(model, fallback) {
-  const m = String(model || '').toLowerCase();
+  const raw = String(model || '').toLowerCase();
+  const m = raw.replace(/\[1m\]/g, '');
+  // An explicit non-default cfg.ctxWindow is a statement about THIS machine's
+  // relay/plan (e.g. a 1M proxy model). It used to be ignored for every model
+  // named in the table, so "ctxWindow: 1048576" silently kept computing against
+  // 200k and reported a normal 269k session as 100% full.
+  const cfgWin = Number(fallback);
+  if (Number.isFinite(cfgWin) && cfgWin > 0 && cfgWin !== DEFAULT_CTX_WINDOW) return cfgWin;
+  if (raw.indexOf('[1m]') !== -1) return ONE_MILLION;
   for (const [prefix, size] of CONTEXT_WINDOWS) if (m.startsWith(prefix)) return size;
-  return fallback;
+  return Number.isFinite(cfgWin) && cfgWin > 0 ? cfgWin : DEFAULT_CTX_WINDOW;
 }
 
 // `session` is the transcript the pet is currently watching, so "本次" means the
 // same session the panel is reporting on — not merely the last file to be written.
+//
+// No session (nothing running, or only stale transcripts on disk) means there is
+// no context to report. Falling back to the global last turn made the panel show
+// an arbitrary old conversation's reading — reliably yesterday's biggest one, at
+// the top of every morning — and that is what the "context is full on first open"
+// report was: a stale session plus a 200k window on a 1M model.
 function snapshot(ledger, opts) {
   const cfg = (opts && opts.cfg) || {};
   const sessionId = (opts && opts.session) || null;
@@ -368,13 +398,16 @@ function snapshot(ledger, opts) {
   // open, the newest file to be written is not necessarily the one on screen.
   const last = sessionId
     ? ((ledger.lastBySession && ledger.lastBySession[sessionId]) || null)
-    : ledger.lastTurn;
+    : null;
 
   const ctxTokens = last ? last.in + last.cc + last.cr + last.out : 0;
-  // A transcript can outgrow the configured window (a proxy model, a wrong setting).
-  // Never render more than 100%: widen the denominator to what was actually used.
-  let win = windowFor(last && last.model, cfg.ctxWindow || 200000);
-  if (ctxTokens > win) win = ctxTokens;
+  // The window is what the model actually has; it is never widened to fit a
+  // reading. The old code raised the denominator to the measurement so the bar
+  // could not exceed 100% — which quietly turned "1M model, 269k used" into
+  // "269k / 269k, 100% full". An over-window reading now says so: `over` is set
+  // and the percentage is capped at 100, the numbers stay honest.
+  const win = windowFor(last && last.model, cfg.ctxWindow || DEFAULT_CTX_WINDOW);
+  const over = ctxTokens > win;
 
   const day = dayKey((opts && opts.now) || Date.now());
   const spark = [];
@@ -395,14 +428,17 @@ function snapshot(ledger, opts) {
     session: bucketOut((sessionId && ledger.sessions[sessionId]) || empty),
     today: bucketOut(ledger.days[day] || empty),
     total: bucketOut(ledger.total),
-    lastTurn: ledger.lastTurn
-      ? { in: ledger.lastTurn.in, out: ledger.lastTurn.out, cc: ledger.lastTurn.cc, cr: ledger.lastTurn.cr, ts: ledger.lastTurn.ts }
+    // The last call of the session on screen, for the same reason as the context
+    // reading above: "本次输出" must not be another terminal's last turn.
+    lastTurn: last
+      ? { in: last.in, out: last.out, cc: last.cc, cr: last.cr, ts: last.ts }
       : null,
     recent: bucketOut(recentAgg),
     ctx: {
       tokens: ctxTokens,
       window: win,
       pct: win ? Math.min(100, Math.round((ctxTokens / win) * 100)) : 0,
+      over,
     },
     spark,
     at: ledger.at,
@@ -411,7 +447,8 @@ function snapshot(ledger, opts) {
 
 module.exports = {
   DEFAULT_DIR, LEDGER_VERSION, SPARK_DAYS, RECENT_IDS_MAX, MAX_FILE_BYTES,
-  emptyAgg, addAgg, dayKey, hitPct, fmtTok,
+  DEFAULT_CTX_WINDOW, ONE_MILLION, CONTEXT_WINDOWS,
+  emptyAgg, addAgg, dayKey, hitPct, fmtTok, windowFor,
   parseLine, ingest, scanOne, createLedger, loadLedger, saveLedger,
   createScanner, snapshot, goneFromDisk,
 };

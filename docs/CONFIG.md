@@ -122,13 +122,17 @@
 | 字段 | 说明 |
 |---|---|
 | `session` / `today` / `total` / `recent` | `{in, out, cc, cr, msgs, input, hit}`；`input = in+cc+cr`（真正发给模型的量），`hit` 是缓存命中率 |
-| `ctx` | `{tokens, window, pct}`；`tokens` 是**最后一次** assistant 响应的 `in+cc+cr+out`（当前上下文占用），不是累计 |
-| `lastTurn` | 最后一次调用的明细 |
+| `ctx` | `{tokens, window, pct, over}`；`tokens` 是**当前会话最后一次** assistant 响应的 `in+cc+cr+out`（当前上下文占用），不是累计；`over` 表示读数超过模型真实窗口 |
+| `lastTurn` | **当前会话**最后一次调用的明细；没有当前会话时为 `null` |
 | `spark` | 近 7 日 `[{day, tokens}]`，末项是今天 |
 | `ready` | 首次全量扫完前为 `false`，面板显示 `…` |
 
-**上下文窗口**按模型前缀匹配（`app/usage.js` 的 `CONTEXT_WINDOWS`），未知模型用配置的 `ctxWindow`（默认 200000）。
-若实测值超过配置分母（代理模型、设置写小了），分母自动抬到实测值，**永远不会显示超过 100%**。
+**上下文窗口**按模型前缀匹配（`app/usage.js` 的 `CONTEXT_WINDOWS`）：当前 Claude 5 全系（Opus 5 系列、Sonnet 5 系列、Haiku 5、Fable、Mythos）是 **1M**，
+Opus/Sonnet/Haiku 4.x 及更早是 200k；模型名带 `[1m]` 标记直接按 1M。
+**`config.json` 里非默认的 `ctxWindow` 优先于模型表**（代理/中转模型的真实窗口以你写的为准），默认值（200000）对已知模型不生效。
+读数超过窗口时**分母保持真实窗口**、百分数封顶 100，并置 `ctx.over`（告警照常触发）——旧版本会把分母抬到实测值，
+把「1M 模型用了 269k」显示成 `269.4k / 269.4k · 100%`，这就是首次打开误报「上下文已满」的来由。
+另外**没有当前会话就没有上下文**（0），不会拿全局最后一次调用顶替。
 
 不显示金额：本项目不内置任何价目表，模型名与单价因代理/第三方网关而异，猜一个数字不如不给。
 
@@ -272,7 +276,7 @@ const GIFS = { thinking:'thinking.gif', working:'working.gif',
 
 - **状态阈值**：改 `app/state.js` 的 `DEFAULTS` 后重启服务（不带金额/用量的语义）。
 - **告警阈值**：改 `app/config.json` 的 `usage` 段，或 `POST /api/config {"usage":{...}}`（不用重启）。
-- **上下文窗口**：`app/usage.js` 的 `CONTEXT_WINDOWS`（按模型前缀匹配），兜底用 `usage.ctxWindow`。
+- **上下文窗口**：`app/usage.js` 的 `CONTEXT_WINDOWS`（按模型前缀匹配）；`usage.ctxWindow` 一旦设成非 200000 就覆盖模型表，否则只作未知模型的兜底。
 - **工具中文名**：`app/server.js` 的 `TOOL_LABELS` 与 `app/pet.html` 的 `TOOL_CN`（两处保持一致）。
 - **数字格式**：`app/usage.js` 的 `fmtTok()` 与 `app/pet.html` 的 `fmtTok()`（两处保持一致，页面是无 import 的静态文件）。
 - **窗口位置/大小**：`app/pet.ps1` 与 `app/host.json`（也可直接拖）。

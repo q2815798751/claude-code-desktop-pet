@@ -145,7 +145,7 @@ function parseTail(text) {
   const lines = text.split('\n');
   let msg = null, tool = '', errAt = null, errSeen = false;
   let title = '', slug = '', cwd = '', branch = '', sid = '';
-  let lastText = '', lastTextTs = 0, lastUser = '', lastUserTs = 0;
+  let lastText = '', lastTextTs = 0, lastUser = '', lastUserTs = 0, prompt = '';
 
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
@@ -162,6 +162,11 @@ function parseTail(text) {
     }
 
     if (!title && o.type === 'ai-title' && o.aiTitle) title = String(o.aiTitle);
+    // `last-prompt` is Claude Code's own record of the newest prompt in this
+    // conversation. It is the fallback name for a session that has not been given
+    // an ai-title yet (the title is written a turn or two in), which used to be
+    // exactly the conversation the usage page called 未命名会话.
+    if (!prompt && o.type === 'last-prompt' && o.lastPrompt) prompt = String(o.lastPrompt);
     if (!slug && o.slug) slug = String(o.slug);
     if (!cwd && o.cwd) cwd = String(o.cwd);
     if (!branch && o.gitBranch) branch = String(o.gitBranch);
@@ -197,7 +202,7 @@ function parseTail(text) {
       if (kind) msg = { kind, ts };
     }
   }
-  return { msg, tool, errAt, partial, title, slug, cwd, branch, sid,
+  return { msg, tool, errAt, partial, title, prompt, slug, cwd, branch, sid,
     lastText, lastTextTs, lastUser, lastUserTs };
 }
 
@@ -238,7 +243,11 @@ function snapshot(opts) {
   let msg = parsed.msg;
   if (!msg && parsed.partial) msg = { kind: 'working', ts: now }; // mid-append = actively writing
 
-  return { path: head.path, mtime: head.mtimeMs, msg, tool: parsed.tool, error: errorOf(parsed, now) };
+  return { path: head.path, mtime: head.mtimeMs, msg, tool: parsed.tool, error: errorOf(parsed, now),
+    // Session identity travels with the same parse. The usage panel names "本次
+    // 会话" by this, and a stale-but-latest transcript (the first thing a morning
+    // start sees) must still be named instead of surfacing as 未命名会话.
+    title: parsed.title || '', prompt: parsed.prompt || '', slug: parsed.slug || '', cwd: parsed.cwd || '' };
 }
 
 // Every session with a transcript written inside `maxAgeMs`, newest first.
